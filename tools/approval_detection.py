@@ -974,6 +974,10 @@ _PARAM_REPLACEMENT_RE = re.compile(r"\$\{[^}/\s]+/[^}/]*/(?P<replacement>[^}]*)\
 _PARAM_DEFAULT_RE = re.compile(r"\$\{[^}:}\s]+:-(?P<default>[^}]*)\}")
 _SIMPLE_SHELL_LITERAL_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
 _ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_SHELL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LEADING_WORD_RE = re.compile(r"\s*([^\s;&|()<>]+)")
+_DECLARATION_WORDS = frozenset({"declare", "typeset", "local", "export", "readonly"})
+_PLAIN_STRING_LITERAL_RE = re.compile(r"'[^']*'|\"[^\"$`\\]*\"")
 _COMMAND_WRAPPER_WORDS = {"sudo", "env", "exec", "nohup", "setsid", "time", "command", "builtin",
                           "nice", "timeout", "stdbuf", "ionice", "chrt", "taskset", "chroot"}
 _SUDO_OPTIONS_WITH_ARG = {"-c", "--close-from", "-g", "--group", "-h", "--host", "-p", "--prompt", "-u", "--user"}
@@ -1414,11 +1418,55 @@ def _deobfuscate_shell_word(word: str) -> str:
     return word
 
 
+def _array_assignment_name_start(command: str, paren: int) -> int:
+    """Where the `name` of an unquoted `name=(` / `name+=(` word ends at the `(` at *paren*, else -1."""
+    if paren < 2 or command[paren - 1] != "=":
+        return -1
+    end = paren - 2 if command[paren - 2] == "+" else paren - 1
+    start = end
+    while start > 0 and command[start - 1].isascii() and (command[start - 1].isalnum() or command[start - 1] == "_"):
+        start -= 1
+    if _SHELL_NAME_RE.fullmatch(command, start, end) and (
+            start == 0 or command[start - 1].isspace() or command[start - 1] in ";&|(`"):
+        return start
+    return -1
+
+
+def _is_inert_array_value(command: str, start: int, end: int, word: str) -> bool:
+    """True for a plain quoted string that opens a `name=(...)` array whose `)` follows on the same line
+    with no separator, redirection, substitution or comment before it: bash and zsh store it, PowerShell
+    reads a parenthesised string as a value, and ksh runs it only when the initializer spans lines
+    (#157490). Judge only text that had no backslash: normalization drops the one in `\\)`."""
+    if not _PLAIN_STRING_LITERAL_RE.fullmatch(word):
+        return False
+    paren = start - 1
+    while paren >= 0 and command[paren] in " \t":
+        paren -= 1
+    if paren < 0 or command[paren] != "(" or _array_assignment_name_start(command, paren) < 0:
+        return False
+    for kind, i, _, quote in _scan_shell(command, end, subst="u", brace=True, comments=True):
+        if kind in ("subst", "comment") or (kind == "char" and quote is None and command[i] in "\n;&|<>()`"):
+            return kind == "char" and command[i] == ")"
+    return False
+
+
+def _starts_with_declaration(command: str, start: int, memo: dict[int, bool]) -> bool:
+    """True when the simple command at *start* is `declare`/`typeset`/`local`/`export`/`readonly`;
+    memoized per start so a long run of array operands reads the leader once."""
+    if start not in memo:
+        leader = _LEADING_WORD_RE.match(command, start)
+        memo[start] = leader is not None and leader.group(1) in _DECLARATION_WORDS
+    return memo[start]
+
+
 def _iter_shell_command_starts(command: str):
     starts = [0]
+    declarations: dict[int, bool] = {}
 
     def scan(start: int, end: int) -> None:
         skip = -1
+        simple = start  # where the current simple command begins
+        parens = []  # per open unquoted `(`: (a command can follow its `)`, the enclosing `simple`)
         for kind, i, j, quote in _scan_shell(command, start, end, subst="uq", stop_unterminated=True,
                                             comments=True):
             if kind == "subst":
@@ -1430,13 +1478,29 @@ def _iter_shell_command_starts(command: str):
                 # `{` opens a brace group only as its own word (after whitespace or a separator): `${IFS}`
                 # is a parameter expansion and `-{delete,print}` a brace-expansion word, and a start
                 # marked inside either splits the word the flat patterns need to see intact.
-                if command[i] in "(;\n" or (command[i] == "{" and (i == 0 or command[i - 1].isspace()
-                                                                   or command[i - 1] in "(;&|)")):
-                    starts.append(i + 1)
+                if command[i] == "(":
+                    # An array assignment is a prefix like `y=1` (`x=(a) reboot` runs reboot), except as
+                    # an operand of a declaration builtin, whose later words are more names.
+                    prefix = (_array_assignment_name_start(command, i) >= 0
+                              and not _starts_with_declaration(command, simple, declarations))
+                    parens.append((prefix, simple))
+                    simple = i + 1
+                    starts.append(simple)
+                elif command[i] == ")":
+                    if parens:
+                        prefix, simple = parens.pop()
+                        if prefix:
+                            simple = j
+                            starts.append(j)
+                elif command[i] in ";\n" or (command[i] == "{" and (i == 0 or command[i - 1].isspace()
+                                                                    or command[i - 1] in "(;&|)")):
+                    simple = i + 1
+                    starts.append(simple)
                 elif command[i] in "&|":
                     repeated = i + 1 < end and command[i + 1] == command[i]
                     skip = i + 1 if repeated else skip
-                    starts.append(i + 1 + repeated)
+                    simple = i + 1 + repeated
+                    starts.append(simple)
 
     scan(0, len(command))
     seen = set()
@@ -1468,8 +1532,9 @@ def _mark_command_starts(command: str, marker: str = "\n", skip=()) -> str:
     return _splice(command, [(o, o, marker) for o in offsets]) if offsets else command
 
 
-def _iter_shell_command_word_spans(command: str):
-    """Yield command-position words that may be executable names."""
+def _iter_shell_command_word_spans(command: str, *, skip_inert_array_values: bool = False):
+    """Yield command-position words that may be executable names. With *skip_inert_array_values*, the
+    quoted first value of a one-line array assignment is not one (see `_is_inert_array_value`)."""
     from tools.approval_wrappers import _is_query_option
     for pos in _iter_shell_command_starts(command):
         wrapper, positionals = None, 0
@@ -1509,6 +1574,9 @@ def _iter_shell_command_word_spans(command: str):
                 continue
             if _ENV_ASSIGNMENT_RE.fullmatch(word):
                 continue
+            if skip_inert_array_values and wrapper is None and _is_inert_array_value(
+                    command, word_start, word_end, word):
+                break
             yield (word_start, word_end, word)
             if name not in _COMMAND_WRAPPER_WORDS:
                 break
@@ -1701,7 +1769,8 @@ def _single_command_detection_variants(
     # backtick word and the command inside it), so apply them sorted; spans overlapping an applied
     # one wait for the next round, one combined variant per nesting level.
     pending = sorted(
-        ((word_start, word_end, deobfuscated) for word_start, word_end, word in _iter_shell_command_word_spans(normalized)
+        ((word_start, word_end, deobfuscated) for word_start, word_end, word in _iter_shell_command_word_spans(
+            normalized, skip_inert_array_values="\\" not in command)
          if (deobfuscated := _deobfuscate_shell_word_for_detection(word)) and deobfuscated != word),
         key=lambda span: span[:2],
     )
